@@ -1,4 +1,12 @@
-# Bonsai on Windows Pascal
+# Pascal Inference Engines
+
+Windows builds and source recipes for NVIDIA Pascal compute capability 6.1. Start with the [engine inventory](docs/engine-inventory.md) for current binaries, exact upstream revisions, checksums and third-party downloads.
+
+- [PrismML Qwen4 Pascal](https://github.com/n3me5is-git/pascal-inference-engines/releases/tag/prism-qwen4-pascal-v0.1.1) comes from run 47556953771.
+- [NeMo Speech CUDA Pascal](https://github.com/n3me5is-git/pascal-inference-engines/releases/tag/nemo-speech-pascal-v0.3.1) comes from run 47454186799.
+- [Pascal media engines](https://github.com/n3me5is-git/pascal-media-engines) contains the Audio.cpp and MiniCPM OCR candidates.
+
+## Bonsai and reference builds
 
 GitHub-hosted Windows builds of the [PrismML llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) for NVIDIA Pascal compute capability 6.1. The workflow fetches pinned upstream source and community patches at build time.
 
@@ -8,13 +16,13 @@ GitHub-hosted Windows builds of the [PrismML llama.cpp fork](https://github.com/
 | `bonsai2-9b-artyom` | [ArtyomITA's GTX 1080 patch](https://github.com/ArtyomITA/bonsai2-ternary-pascal) for Bonsai 2 9B PQ2_0 with MTP. |
 | `bonsai2-27b-killy` | [Killy's GTX 1080 Ti patch](https://github.com/killy-netsphere/bonsai2-1080ti) for Bonsai 2 27B PQ2_0 and its external drafter. Follow the author's model and runtime flags. |
 
-Download the Windows ZIPs and SHA-256 checksums from [Releases](https://github.com/n3me5is-git/bonsai-pascal-windows/releases). The underlying build artifacts are also available in **Actions**. Extract each package into its own folder. The ZIP includes the engine, `llama-bench`, runtime DLLs, source revision and SHA-256 checksums. Download model weights and projectors from their respective authors.
+Download the Windows ZIPs and SHA-256 checksums from [Releases](https://github.com/n3me5is-git/pascal-inference-engines/releases). The underlying build artifacts are also available in **Actions**. Extract each package into its own folder. The ZIP includes the engine, `llama-bench`, runtime DLLs, source revision and SHA-256 checksums. Download model weights and projectors from their respective authors.
 
 The hosted runner verifies compilation and checks that the CUDA DLL contains native `sm_61` code. Inference, Vision, and performance must be verified on a Pascal GPU. For a useful comparison, keep the same GGUF, prompt, context, Vision projector and MTP setting, and record prompt evaluation time, generation rate and dedicated/shared GPU memory. Treat the older patched profiles as their own model configurations.
 
 ## Joris PTQ1_0 and Turbo3
 
-The [unified Pascal preview workflow](.github/workflows/build-joris.yml) applies all five [Joris patches](https://github.com/joris-sta/llama-cpp-pascal) to `spiritbuun/buun-llama-cpp@1e50db7be8e87d80d660f6ea18e01f2a599ffcba`. [The rebase preflight](https://github.com/n3me5is-git/bonsai-pascal-windows/actions/runs/47219056699) verified all five resolved patches and the Windows overlay. The original preview used `e87f2da`. The preview adds an opt-in Artyom strided-copy port and an independent Pascal switch for the resident tiled concat path used by Killy's approach. See [runtime switches](docs/runtime-switches.md) and the [optimization plan](docs/optimization-plan.md). The author tested Bonsai 2 27B using the patched engine on Pascal. Bonsai 2.5, Vision and MTP are separate compatibility checks.
+The [unified Pascal preview workflow](.github/workflows/build-joris.yml) applies all five [Joris patches](https://github.com/joris-sta/llama-cpp-pascal) to `spiritbuun/buun-llama-cpp@1e50db7be8e87d80d660f6ea18e01f2a599ffcba`. [The rebase preflight](https://github.com/n3me5is-git/pascal-inference-engines/actions/runs/47219056699) verified all five resolved patches and the Windows overlay. The original preview used `e87f2da`. The preview adds an opt-in Artyom strided-copy port and an independent Pascal switch for the resident tiled concat path used by Killy's approach. See [runtime switches](docs/runtime-switches.md) and the [optimization plan](docs/optimization-plan.md). The author tested Bonsai 2 27B using the patched engine on Pascal. Bonsai 2.5, Vision and MTP are separate compatibility checks.
 
 For prefill, compare the patched binary with `GGML_CUDA_PTQ1_PASCAL_MMQ=off` and `=on`, with the same model, cache, batch, request and fresh slot. This toggle isolates the DP4A prefill kernel. Compare decode separately using the PTQ1 GEMV switch, then compare Turbo3 cache with the chosen baseline cache. Check output parity with deterministic sampling and no draft before enabling MTP. Use a second measurement with the same prefix and a short follow-up to distinguish new-token prefill from history replay. Record time to first token and the number of prompt tokens actually evaluated.
 

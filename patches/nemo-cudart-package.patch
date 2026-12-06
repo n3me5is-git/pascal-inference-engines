@@ -1,0 +1,13 @@
+--- a/scripts/windows/package-release.ps1
++++ b/scripts/windows/package-release.ps1
+@@ -111,6 +111,10 @@
+               'ws2_32|wsock32|mswsock|bcrypt|crypt32|ncrypt|secur32|dbghelp|shlwapi|winmm|ntdll|userenv|' +
+               'psapi|version|iphlpapi|setupapi|cfgmgr32|comctl32|comdlg32|rpcrt4|dnsapi|powrprof|winhttp|' +
+               'wininet|normaliz|avrt|ucrtbase|nvcuda|nvml|vulkan-1)\.dll$'
++    if ($Backend -eq 'cuda' -and $Architecture -eq 'x64') {
++        $cudart = Join-Path $env:CUDA_PATH 'bin\cudart64_12.dll'
++        Copy-Item -LiteralPath $cudart -Destination $bin
++    }
+     $bundled = @{}
+     Get-ChildItem $bin -Filter '*.dll' | ForEach-Object { $bundled[$_.Name.ToLowerInvariant()] = $true }
+     $missing = @()
