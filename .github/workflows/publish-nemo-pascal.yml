@@ -1,0 +1,84 @@
+name: Publish the verified NeMo Pascal build
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-nemo-pascal.yml']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '47454186799'
+      SOURCE_COMMIT: 55ab5bb69a28170f117882384b86471b1f38da7d
+      ARTIFACT_ID: '15906183926'
+      ARTIFACT_SHA256: 737d8f7519c8f28f22bed62597089d0bcb9560c2ca5406aa643c82ee2009d5ed
+      PACKAGE_SHA256: 03bb7a17184c1d4ae20dd276ee1241341ed1fdae8e53ee4205b90744cd4f115c
+      RELEASE_TAG: nemo-speech-pascal-v0.3.1
+    steps:
+      - name: Recover and verify the original Windows package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already published. Existing assets are retained."
+            exit 0
+          fi
+          mkdir dist
+          run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+          jq -e --arg sha "$SOURCE_COMMIT" '.conclusion == "success" and .head_sha == $sha' <<< "$run_json"
+          artifact_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID")
+          jq -e --arg run "$SOURCE_RUN" --arg digest "sha256:$ARTIFACT_SHA256" \
+            '.expired == false and .digest == $digest and (.workflow_run.id | tostring) == $run' <<< "$artifact_json"
+
+          curl --fail-with-body --silent --show-error --location --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" \
+            --output actions-artifact.zip
+          echo "$ARTIFACT_SHA256  actions-artifact.zip" | sha256sum --check
+          python - <<'PY'
+          from pathlib import Path, PurePosixPath
+          from shutil import copyfileobj
+          from zipfile import ZipFile
+
+          dist = Path("dist")
+          with ZipFile("actions-artifact.zip") as build:
+              entries = [item for item in build.infolist() if not item.is_dir()]
+              package_name = "nemo-speech-0.3.1-pascal-windows-x86_64-cuda.zip"
+              expected_names = {package_name, "cuda-architectures.txt"}
+              selected = [(item, PurePosixPath(item.filename).name) for item in entries
+                          if PurePosixPath(item.filename).name in expected_names]
+              assert len(selected) == 2 and {name for _, name in selected} == expected_names
+              for item, name in selected:
+                  with build.open(item) as source, (dist / name).open("wb") as target:
+                      copyfileobj(source, target)
+          cuda_listing = (dist / "cuda-architectures.txt").read_bytes()
+          assert b"sm_61" in cuda_listing.replace(b"\x00", b""), "Expected native sm_61 device code"
+          with ZipFile(dist / package_name) as package:
+              files = {PurePosixPath(name.replace("\\", "/")).name for name in package.namelist()}
+              expected = {"nemo-speech.exe", "ggml-cuda.dll", "cudart64_12.dll",
+                          "cublas64_12.dll", "cublasLt64_12.dll"}
+              assert expected <= files, expected - files
+          PY
+          (cd dist && echo "$PACKAGE_SHA256  nemo-speech-0.3.1-pascal-windows-x86_64-cuda.zip" | sha256sum --check)
+          (cd dist && sha256sum -- *.zip cuda-architectures.txt > SHA256SUMS.txt)
+
+          cat > release-notes.md <<EOF
+          Windows x64, CUDA 12.8.1 and native \`sm_61\` for the HTTP ASR and diarization build of NVIDIA NeMo-Speech.cpp.
+
+          - [Upstream source](https://github.com/NVIDIA/NeMo-Speech.cpp/tree/abb0523d8c9cd47737ebf0f6cbe389e5537ff0f8)
+          - [Exact Windows build recipe](https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_COMMIT/.github/workflows/build-nemo-pascal.yml)
+          - [Original successful workflow run](https://github.com/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN)
+
+          The binary ZIP is copied byte-for-byte from that Actions artifact. Its CUDA DLLs are bundled. Verify the ZIP with SHA256SUMS.txt before extracting. Obtain model weights separately.
+          EOF
+          gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_COMMIT" --latest=false \
+            --title "NeMo Speech 0.3.1 Pascal CUDA 12.8 (Windows x64)" --notes-file release-notes.md
