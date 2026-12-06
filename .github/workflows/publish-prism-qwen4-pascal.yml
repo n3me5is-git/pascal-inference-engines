@@ -1,0 +1,56 @@
+name: Publish the verified PrismML Qwen4 build
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-prism-qwen4-pascal.yml']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: '47556953771'
+      SOURCE_COMMIT: a5c48101d3d1770b8f4c05696163574c0de751f3
+      ARTIFACT_ID: '15948748381'
+      ARTIFACT_SHA256: 36a4bb150804bdfaa71f9d6c6999996f95a525ad95f3f2e4948498b5129b3845
+      RELEASE_TAG: prism-qwen4-pascal-v0.1.1
+    steps:
+      - name: Verify the original artifact and publish it unchanged
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already published. Existing assets are retained."
+            exit 0
+          fi
+          run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+          jq -e --arg sha "$SOURCE_COMMIT" '.conclusion == "success" and .head_sha == $sha' <<< "$run_json"
+          artifact_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID")
+          jq -e --arg run "$SOURCE_RUN" --arg digest "sha256:$ARTIFACT_SHA256" \
+            '.expired == false and .digest == $digest and (.workflow_run.id | tostring) == $run' <<< "$artifact_json"
+
+          package=prism-qwen4-win-x64-cuda124-sm61.zip
+          curl --fail-with-body --silent --show-error --location --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" \
+            --output "$package"
+          echo "$ARTIFACT_SHA256  $package" | sha256sum --check
+          unzip -p "$package" BUILD.txt | grep -F "$SOURCE_COMMIT"
+          unzip -p "$package" SHA256SUMS.txt > ENGINE-FILES-SHA256.txt
+          sha256sum "$package" > SHA256SUMS.txt
+
+          cat > release-notes.md <<EOF
+          Exact Windows build from successful [Actions run $SOURCE_RUN](https://github.com/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN). CUDA 12.4.1 with native sm_61, Qwen4 support and the experimental Pascal attention paths. See the [build recipe and patch order](https://github.com/$GITHUB_REPOSITORY/blob/$SOURCE_COMMIT/.github/workflows/build-prism-pascal.yml) and [patches](https://github.com/$GITHUB_REPOSITORY/tree/$SOURCE_COMMIT/patches).
+
+          Verify the ZIP with SHA256SUMS.txt. ENGINE-FILES-SHA256.txt is the unchanged per-file manifest from the package. Model weights are obtained separately.
+          EOF
+          gh release create "$RELEASE_TAG" "$package" SHA256SUMS.txt ENGINE-FILES-SHA256.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$SOURCE_COMMIT" \
+            --title "PrismML Qwen4 Pascal 0.1.1 CUDA 12.4 (Windows x64)" --notes-file release-notes.md
