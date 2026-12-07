@@ -35,6 +35,7 @@ on:
       - patches/prism-pascal-attention.patch
       - patches/prism-qwen4-loop-v22.patch
       - patches/prism-qwen4-loop-dynamic.patch
+      - patches/prism-qwen4-loop-moe-cache.patch
       - scripts/pack-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
@@ -99,7 +100,7 @@ jobs:
             $extra += 'prism-qwen4-loop-v22'
           }
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic') {
-            $extra += 'prism-qwen4-loop-dynamic'
+            $extra += 'prism-qwen4-loop-dynamic', 'prism-qwen4-loop-moe-cache'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -239,11 +240,11 @@ jobs:
           $tag = 'prism-qwen4-loop-pascal-v0.1.0-preview.1'
           $zip = 'prism-qwen4-loop-win-x64-cuda124-sm61.zip'
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic') {
-            $tag = 'prism-qwen4-loop-dynamic-pascal-v0.1.0-preview.1'
+            $tag = 'prism-qwen4-loop-dynamic-pascal-v0.1.0-preview.2'
             $zip = 'prism-qwen4-loop-dynamic-win-x64-cuda124-sm61.zip'
           }
           Compress-Archive -Path 'dist/*' -DestinationPath $zip
           $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content -LiteralPath SHA256SUMS.txt -Encoding Ascii
           Copy-Item -LiteralPath 'dist/SHA256SUMS.txt' -Destination ENGINE-FILES-SHA256.txt
-          gh release create $tag $zip SHA256SUMS.txt ENGINE-FILES-SHA256.txt --target $env:GITHUB_SHA --prerelease --latest=false --title 'PrismML Qwen4 Loop Windows Pascal preview 1' --notes-file docs/qwen4-loop.md
+          gh release create $tag $zip SHA256SUMS.txt ENGINE-FILES-SHA256.txt --target $env:GITHUB_SHA --prerelease --latest=false --title 'PrismML Qwen4 Loop Windows Pascal' --notes-file docs/qwen4-loop.md

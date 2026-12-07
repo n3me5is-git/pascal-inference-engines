@@ -1,0 +1,97 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index fc95c27801af64902335966a93a218f6a359ca6e..dcbf244ff7b18820b6f461752804140cc7b3768a 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -678,6 +678,7 @@ extern "C" {
+         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
+         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
++        GGML_TENSOR_FLAG_REFRESH_SRC0 = 32, // ...needs its own split and transfer when src[0] is copied across backends
+     };
+ 
+     enum ggml_tri_type {
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 1c16500b8c0510e56c42cd7c31732274c49b9fc2..0702375c023a2659ad5c4aeffeb31014c7bcbce9 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1457,6 +1457,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         }
+         split->i_start = 0;
+         split->n_inputs = 0;
++        const int first_op = i;
+         int cur_backend_id = split->backend_id;
+         for (; i < graph->n_nodes; i++) {
+             struct ggml_tensor * node = graph->nodes[i];
+@@ -1470,8 +1471,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+             GGML_ASSERT(node_backend_id != -1); // all nodes should be assigned by now, this can happen if there is no CPU fallback
+ 
+             // check if we should start a new split based on the sources of the current node
+-            bool need_new_split = false;
+-            if (node_backend_id == cur_backend_id && split->n_inputs > 0) {
++            ggml_tensor * src0 = node->src[0];
++            const bool refresh_src0 = (node->flags & GGML_TENSOR_FLAG_REFRESH_SRC0) && src0 != NULL &&
++                tensor_backend_id(src0) != node_backend_id && !ggml_backend_sched_buffer_supported(sched, src0, node_backend_id);
++            // Routing callbacks consume the result of earlier ops, even in a split with no transfers.
++            bool need_new_split = refresh_src0 && i > std::max(first_op, split->i_start);
++            if (!need_new_split && node_backend_id == cur_backend_id && split->n_inputs > 0) {
+                 for (int j = 0; j < GGML_MAX_SRC; j++) {
+                     struct ggml_tensor * src = node->src[j];
+                     if (src == NULL) {
+@@ -1522,7 +1527,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+ 
+                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                     // create a copy of the input in the split's backend
+-                    if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
++                    const bool new_copy = tensor_id_copy(src_id, cur_backend_id, 0) == NULL;
++                    if (new_copy) {
+                         ggml_backend_t backend = sched->backends[cur_backend_id];
+                         for (int c = 0; c < sched->n_copies; c++) {
+                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+@@ -1534,6 +1540,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+                             tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
+                             SET_CAUSE(tensor_copy, "4.cpy");
+                         }
++                    }
++                    // Reuse the allocation, but run the copy callback for every marked consumer.
++                    if (new_copy || (j == 0 && refresh_src0)) {
+                         int n_inputs = split->n_inputs++;
+                         if (n_inputs >= split->inputs_capacity) {
+                             ggml_backend_sched_split_inputs_grow(split);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f58fa97aea8adb14f607ee6b7ac3bb6819b94fde..41e81888c5136a9e4acd531d80cc8318b94d70d5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -204,6 +204,7 @@ llama_context::llama_context(
+     }
+ 
+     cparams.loop_dynamic = params.loop_dynamic;
++    cparams.loop_passes  = cparams.loop_dynamic ? 1 : llama_model_qwen4_loop_passes(&model);
+     if (cparams.loop_dynamic) {
+         LLAMA_LOG_INFO("%s: Qwen4 dynamic starts at T=1, reserving for T=%d\n", __func__, model.qwen4_loop->passes);
+     }
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 672b4a3d6ecc29831dd864ce373f509cd3cceaed..b69694c25470d6324cadaba9a56485e5e78f6503 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1803,6 +1803,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+         ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
+         ggml_mul_mat_id(ctx0, moe_cache->get_experts(w), cur_mm, slots);
+ 
++    if (cparams.loop_passes > 1 && slots == nullptr) {
++        // The large-ubatch callback only copies the expert rows selected for this visit.
++        res->flags |= GGML_TENSOR_FLAG_REFRESH_SRC0;
++    }
++
+     if (prec_policy) {
+         prec_policy->apply(res);
+     }
+@@ -2724,6 +2729,9 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
+     if (!ggml_backend_supports_op(moe_cache->backend(il), slots)) {
+         return nullptr;
+     }
++    if (cparams.loop_passes > 1) {
++        slots->flags |= GGML_TENSOR_FLAG_REFRESH_SRC0;
++    }
+     ggml_backend_sched_set_tensor_backend(sched, slots, moe_cache->backend(il));
+     cb(slots, "ffn_moe_slots", il);
+ 

@@ -14,6 +14,10 @@ For T3, use `--loop-passes 3` and the matching sidecar from `default_t3`. Each d
 
 Depth is selected at model load. Use one fixed depth per worker and test the optional passes with speculative decoding disabled. The hosted runner checks compilation, CLI options, and embedded native CUDA code. Performance and output parity on a physical Pascal card are separate validation gates. For comparisons, hold the model, context, prompt, cache type, batch and sampling parameters constant. Start with text prompts and compare stock against T1 before measuring T2 and T3.
 
+On the GTX 1070 Ti at 16K, preview 1 with T1 matched the reference token probabilities on a deterministic probe. The long reasoning workload decoded at 24.74 tokens/s, compared with 24.38 tokens/s for the reference. Both requests reached the same 1,536-token output limit. The fixed T2 candidate aborted during graph initialization with the SSD-backed expert cache. Disabling that cache isolated the problem: T2 loaded and generated 96 tokens at 6.02 tokens/s with CPU experts. That bypass was a diagnostic run with a different token budget and expert placement.
+
+Preview 2 addresses the SSD cache error by preserving each repeated visit's routing boundary while sharing the physical expert bank and replacement policy. The dynamic executable also supports fixed depth by omitting `--loop-dynamic`.
+
 ## Dynamic candidate
 
 The dynamic candidate adds `--loop-dynamic`. Start one worker with `--parallel 1`, the desired maximum `--loop-passes 2` or `3`, the matching sidecar and `--spec-type none`. This worker starts at T1. A request can set the top-level integer `loop_passes` from 1 to the configured maximum. Omitting it uses T1.
