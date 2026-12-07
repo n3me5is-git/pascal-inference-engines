@@ -14,6 +14,7 @@ on:
       - prism-pascal-vision-mtp
       - prism-pascal-qwen4
       - prism-pascal-qwen4-loop
+      - prism-pascal-qwen4-loop-dynamic
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
@@ -33,6 +34,7 @@ on:
       - patches/prism-prefill-adaptive-pack.patch
       - patches/prism-pascal-attention.patch
       - patches/prism-qwen4-loop-v22.patch
+      - patches/prism-qwen4-loop-dynamic.patch
       - scripts/pack-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
@@ -90,11 +92,14 @@ jobs:
           git -C source apply --check $experimentalPatch
           git -C source apply $experimentalPatch
           $extra = @('prism-ptq1-2col-bare', 'prism-router-resource', 'prism-vision-on-demand', 'prism-arg-callbacks', 'prism-mtp-media-tail')
-          if ($env:GITHUB_REF_NAME -in 'prism-pascal-qwen4', 'prism-pascal-qwen4-loop') {
+          if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4*') {
             $extra += 'prism-qwen4-compat', 'prism-moe-frequency', 'prism-moe-ssd', 'prism-moe-prefill-pipeline', 'prism-prefill-adaptive-pack', 'prism-pascal-attention'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop') {
+          if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop*') {
             $extra += 'prism-qwen4-loop-v22'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic') {
+            $extra += 'prism-qwen4-loop-dynamic'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -136,6 +141,7 @@ jobs:
           set "QWEN4="
           if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4" set "QWEN4=1"
           if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4-loop" set "QWEN4=1"
+          if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4-loop-dynamic" set "QWEN4=1"
           if defined QWEN4 (
             cmake --build build --target src/CMakeFiles/llama.dir/llama-moe-cache.cpp.obj src/CMakeFiles/llama.dir/llama-model-loader.cpp.obj src/CMakeFiles/llama.dir/llama-context.cpp.obj src/CMakeFiles/llama.dir/llama-memory-hybrid.cpp.obj src/CMakeFiles/llama.dir/Unity/unity_9_cxx.cxx.obj --parallel 3 > build-qwen4.log 2>&1 || (type build-qwen4.log & exit /b 1)
           )
@@ -177,12 +183,15 @@ jobs:
           Copy-Item scripts/start-prism-pascal.ps1, scripts/measure-prefix.ps1, scripts/measure-checkpoint.ps1, scripts/models.example.ini, docs/prism-profile-options.md -Destination dist
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
           $options = '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail', '--spec-draft-skip-media', '--pause-on-process', '--router-control-port', '--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib'
-          if ($env:GITHUB_REF_NAME -in 'prism-pascal-qwen4', 'prism-pascal-qwen4-loop') {
+          if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4*') {
             Copy-Item scripts/pack-moe-experts.py, licenses/sm61-community-MIT.txt -Destination dist
             $options += '--moe-ssd', '--moe-prefetch-mib', '--moe-stage-mib', '--moe-prefill-pipeline', '--moe-io-profile', '--spec-mtp-adaptive', '--ple-prefetch-ahead-mib', '--moe-expert-pack', '--cuda-pascal-qsa-sparse', '--cuda-pascal-dp4a-attn'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop') {
+          if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop*') {
             $options += '--loop-adapter', '--loop-passes'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic') {
+            $options += '--loop-dynamic'
           }
           $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
           if (Test-Path -LiteralPath $driver) {
@@ -222,13 +231,17 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the looped engine candidate
-        if: github.ref_name == 'prism-pascal-qwen4-loop'
+        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $tag = 'prism-qwen4-loop-pascal-v0.1.0-preview.1'
           $zip = 'prism-qwen4-loop-win-x64-cuda124-sm61.zip'
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic') {
+            $tag = 'prism-qwen4-loop-dynamic-pascal-v0.1.0-preview.1'
+            $zip = 'prism-qwen4-loop-dynamic-win-x64-cuda124-sm61.zip'
+          }
           Compress-Archive -Path 'dist/*' -DestinationPath $zip
           $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
           "$hash  $zip" | Set-Content -LiteralPath SHA256SUMS.txt -Encoding Ascii

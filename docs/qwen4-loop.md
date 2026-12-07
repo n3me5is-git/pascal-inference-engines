@@ -13,3 +13,19 @@ For T2, launch the same Qwen4 GGUF and add these arguments to the server command
 For T3, use `--loop-passes 3` and the matching sidecar from `default_t3`. Each directory contains a `loop_adapter_mlx.safetensors` file and its same-stem JSON. Obtain the MIT-licensed v2.2 bundles from the [pinned adapter revision](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/tree/b824030/sushi). The release ZIP contains the engine, runtime libraries and checksums. Model and adapter weights are separate downloads.
 
 Depth is selected at model load. Use one fixed depth per worker and test the optional passes with speculative decoding disabled. The hosted runner checks compilation, CLI options, and embedded native CUDA code. Performance and output parity on a physical Pascal card are separate validation gates. For comparisons, hold the model, context, prompt, cache type, batch and sampling parameters constant. Start with text prompts and compare stock against T1 before measuring T2 and T3.
+
+## Dynamic candidate
+
+The dynamic candidate adds `--loop-dynamic`. Start one worker with `--parallel 1`, the desired maximum `--loop-passes 2` or `3`, the matching sidecar and `--spec-type none`. This worker starts at T1. A request can set the top-level integer `loop_passes` from 1 to the configured maximum. Omitting it uses T1.
+
+Changing depth keeps the model and experts resident. The worker clears its sequence state, retained prefixes, checkpoints, and graph caches before processing a prompt at the new depth. Consecutive requests at the same depth can reuse their compatible prefix. The dynamic worker reserves state for its configured maximum depth, so choose a lower maximum or a fixed profile when GPU memory matters. With a T3 bundle, a T2 request uses the first bridge transition from that bundle.
+
+Example request for `POST /v1/chat/completions`.
+
+```json
+{
+  "model": "qwen4-unsloth",
+  "messages": [{"role": "user", "content": "Solve the planning problem."}],
+  "loop_passes": 2
+}
+```
