@@ -1,6 +1,8 @@
-# Bonsai on Windows Pascal
+# PrismML Inference on Windows Pascal
 
 GitHub-hosted Windows builds of the [PrismML llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) for NVIDIA Pascal compute capability 6.1. The workflow fetches pinned upstream source and community patches at build time.
+
+The experimental [Qwen4 looped port](docs/qwen4-loop.md) builds on the same CUDA 12.4.1 engine revision as the Qwen4 0.1.1 release.
 
 | Artifact profile | Intended comparison |
 | --- | --- |

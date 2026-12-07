@@ -13,6 +13,7 @@ on:
       - prism-pascal-ptq1-fusion
       - prism-pascal-vision-mtp
       - prism-pascal-qwen4
+      - prism-pascal-qwen4-loop
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
@@ -31,6 +32,7 @@ on:
       - patches/prism-moe-prefill-pipeline.patch
       - patches/prism-prefill-adaptive-pack.patch
       - patches/prism-pascal-attention.patch
+      - patches/prism-qwen4-loop-v22.patch
       - scripts/pack-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
@@ -48,6 +50,8 @@ jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 90
+    permissions:
+      contents: write
     env:
       SOURCE_REV: f70247610e588c7f843349f769c9a6fe7f683695
       CUDA_ROOT: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4
@@ -86,8 +90,11 @@ jobs:
           git -C source apply --check $experimentalPatch
           git -C source apply $experimentalPatch
           $extra = @('prism-ptq1-2col-bare', 'prism-router-resource', 'prism-vision-on-demand', 'prism-arg-callbacks', 'prism-mtp-media-tail')
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4') {
+          if ($env:GITHUB_REF_NAME -in 'prism-pascal-qwen4', 'prism-pascal-qwen4-loop') {
             $extra += 'prism-qwen4-compat', 'prism-moe-frequency', 'prism-moe-ssd', 'prism-moe-prefill-pipeline', 'prism-prefill-adaptive-pack', 'prism-pascal-attention'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop') {
+            $extra += 'prism-qwen4-loop-v22'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -126,7 +133,10 @@ jobs:
           set "PATH=%CUDA_ROOT%\bin;%PATH%"
           cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_FA=ON -DCMAKE_CUDA_ARCHITECTURES=61-real "-DCMAKE_CUDA_COMPILER=%CUDA_ROOT%\bin\nvcc.exe" -DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=ON -DGGML_CUDA_GRAPHS=ON -DLLAMA_BUILD_UI=ON -DLLAMA_USE_PREBUILT_UI=OFF || exit /b 1
           cmake --build build --target common/CMakeFiles/llama-common.dir/arg.cpp.obj common/CMakeFiles/llama-common.dir/speculative.cpp.obj tools/server/CMakeFiles/server-context.dir/server-context.cpp.obj tools/server/CMakeFiles/llama-server-impl.dir/server.cpp.obj tools/server/CMakeFiles/llama-server-impl.dir/server-models.cpp.obj --parallel 3 > build-preflight.log 2>&1 || (type build-preflight.log & exit /b 1)
-          if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4" (
+          set "QWEN4="
+          if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4" set "QWEN4=1"
+          if "%GITHUB_REF_NAME%"=="prism-pascal-qwen4-loop" set "QWEN4=1"
+          if defined QWEN4 (
             cmake --build build --target src/CMakeFiles/llama.dir/llama-moe-cache.cpp.obj src/CMakeFiles/llama.dir/llama-model-loader.cpp.obj src/CMakeFiles/llama.dir/llama-context.cpp.obj src/CMakeFiles/llama.dir/llama-memory-hybrid.cpp.obj src/CMakeFiles/llama.dir/Unity/unity_9_cxx.cxx.obj --parallel 3 > build-qwen4.log 2>&1 || (type build-qwen4.log & exit /b 1)
           )
           cmake --build build --target ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/ggml-cuda.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/mmvq.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/gated_delta_net.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/turbo3-pascal.cu.obj ggml/src/ggml-cuda/CMakeFiles/ggml-cuda.dir/fattn.cu.obj --parallel 2 > build-cuda.log 2>&1 || (type build-cuda.log & exit /b 1)
@@ -167,9 +177,12 @@ jobs:
           Copy-Item scripts/start-prism-pascal.ps1, scripts/measure-prefix.ps1, scripts/measure-checkpoint.ps1, scripts/models.example.ini, docs/prism-profile-options.md -Destination dist
           ./scripts/complete-windows-runtime.ps1 -Bundle dist
           $options = '--cuda-fusion', '--cuda-pascal-ptq1-mmq', '--cuda-pascal-ptq1-fusion-2col', '--cuda-pascal-gdn-chunk', '--cuda-pascal-graphs', '--cuda-pascal-fast-copy', '--cuda-pascal-concat-tile', '--mtp-prefill', '--spec-draft-prefill-tail', '--spec-draft-skip-media', '--pause-on-process', '--router-control-port', '--mmproj-gpu-on-demand', '--mmproj-gpu-reserve-mib'
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4') {
+          if ($env:GITHUB_REF_NAME -in 'prism-pascal-qwen4', 'prism-pascal-qwen4-loop') {
             Copy-Item scripts/pack-moe-experts.py, licenses/sm61-community-MIT.txt -Destination dist
             $options += '--moe-ssd', '--moe-prefetch-mib', '--moe-stage-mib', '--moe-prefill-pipeline', '--moe-io-profile', '--spec-mtp-adaptive', '--ple-prefetch-ahead-mib', '--moe-expert-pack', '--cuda-pascal-qsa-sparse', '--cuda-pascal-dp4a-attn'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop') {
+            $options += '--loop-adapter', '--loop-passes'
           }
           $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
           if (Test-Path -LiteralPath $driver) {
@@ -207,3 +220,17 @@ jobs:
           name: prism-pascal-win-x64-cuda124-sm61
           path: dist/
           if-no-files-found: error
+
+      - name: Publish the looped engine candidate
+        if: github.ref_name == 'prism-pascal-qwen4-loop'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tag = 'prism-qwen4-loop-pascal-v0.1.0-preview.1'
+          $zip = 'prism-qwen4-loop-win-x64-cuda124-sm61.zip'
+          Compress-Archive -Path 'dist/*' -DestinationPath $zip
+          $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -LiteralPath SHA256SUMS.txt -Encoding Ascii
+          Copy-Item -LiteralPath 'dist/SHA256SUMS.txt' -Destination ENGINE-FILES-SHA256.txt
+          gh release create $tag $zip SHA256SUMS.txt ENGINE-FILES-SHA256.txt --target $env:GITHUB_SHA --prerelease --latest=false --title 'PrismML Qwen4 Loop Windows Pascal preview 1' --notes-file docs/qwen4-loop.md
