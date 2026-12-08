@@ -23,4 +23,8 @@ The pinned tier stored 610 experts in 511.89 MiB. The engine's I/O counters repo
 
 The first Prism ranking comparison produced different greedy text. A no-ranking repeat also diverged from its first run and then matched the ranked run on the 16-token replay. Keep the experimental cache policies opt-in until repeated long-prompt comparisons establish their performance and output stability.
 
+Three synthetic requests each produced separate coding, creative writing and science rankings from the Traced build. On a creative prompt held out from calibration, the generic Basalt profile produced 306.0 / 23.89 tok/s in 48.37 s and the trained profile produced 338.6 / 23.95 tok/s in 44.72 s. Both used the same build and a 512 MiB pinned tier. The latter was tested second.
+
+The HostOnly build adds a profile mode that pins ranked experts in RAM without seeding VRAM. On 25,029 tokens, it produced 412.3 / 23.02 tok/s in 73.38 s, compared with 399.9 / 24.37 tok/s in 74.47 s with ranking and pinned residency disabled. On 11,525 tokens the respective elapsed times were 53.47 and 52.62 s. [HostOnly build](https://github.com/n3me5is-git/pascal-inference-engines/actions/runs/48119651389)
+
 [Prism Host build](https://github.com/n3me5is-git/pascal-inference-engines/actions/runs/48110650065) · [Strata Terminal Pascal preview](https://github.com/n3me5is-git/Strata/releases/tag/pascal-terminal-v0.2.29-preview.1) · [Upstream Strata CUDA release](https://github.com/Niko1221/Strata/releases/tag/v0.2.29)
