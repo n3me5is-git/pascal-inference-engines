@@ -1,0 +1,511 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 58a3272..60db720 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2946,6 +2946,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_expert_profile = value;
+         }
+     ).set_env("LLAMA_ARG_MOE_EXPERT_PROFILE"));
++    add_opt(common_arg(
++        {"--moe-host-resident-mib"}, "N",
++        "reserve up to N MiB of pinned RAM for experts beyond the ranked GPU cache",
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("MoE host resident budget cannot be negative");
++            }
++            params.moe_host_resident_size = size_t(value) * 1024 * 1024;
++        }
++    ).set_env("LLAMA_ARG_MOE_HOST_RESIDENT_MIB"));
+     add_opt(common_arg(
+         {"-ncffn", "--n-cpu-ffn"}, "N",
+         "keep the dense FFN weights of the first N layers in the CPU\n"
+diff --git a/common/common.cpp b/common/common.cpp
+index ae719dd..f7d812a 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1824,6 +1824,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.ple_prefetch_ahead = params.ple_prefetch_ahead;
+     cparams.moe_expert_pack = params.moe_expert_pack.empty() ? nullptr : params.moe_expert_pack.c_str();
+     cparams.moe_expert_profile = params.moe_expert_profile.empty() ? nullptr : params.moe_expert_profile.c_str();
++    cparams.moe_host_resident_size = params.moe_host_resident_size;
+     cparams.loop_dynamic = params.loop_dynamic;
+ 
+     return cparams;
+diff --git a/common/common.h b/common/common.h
+index 1a0f220..956be0e 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -649,6 +649,7 @@ struct common_params {
+     size_t ple_prefetch_ahead = 0;
+     std::string moe_expert_pack;
+     std::string moe_expert_profile;
++    size_t moe_host_resident_size = 0;
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+ 
+diff --git a/include/llama.h b/include/llama.h
+index a4e9322..592bfe0 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -423,6 +423,7 @@ extern "C" {
+         size_t ple_prefetch_ahead; // limit in bytes for Qwen4 PLE read-ahead, zero disables it [EXPERIMENTAL]
+         const char * moe_expert_pack; // optional file-backed, interleaved MoE records [EXPERIMENTAL]
+         const char * moe_expert_profile; // optional STRP v1 ranking used only to prime the GPU expert cache [EXPERIMENTAL]
++        size_t moe_host_resident_size; // maximum pinned backing storage for ranked experts that do not fit on the GPU [EXPERIMENTAL]
+ 
+         // Abort callback
+         // if it returns true, execution of llama_decode() will be aborted
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index eb8788f..0fb79ce 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -618,6 +618,10 @@ llama_context::llama_context(
+ 
+         const char * expert_pack = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_expert_pack : nullptr;
+         const char * expert_profile = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_expert_profile : nullptr;
++        const size_t host_resident = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_host_resident_size : 0;
++        if (host_resident && (!expert_profile || !*expert_profile)) {
++            throw std::runtime_error("--moe-host-resident-mib requires --moe-expert-profile");
++        }
+         if (expert_pack && *expert_pack && cparams.moe_cache_size == 0) {
+             throw std::runtime_error("--moe-expert-pack requires a nonzero GPU expert cache");
+         }
+@@ -627,7 +631,7 @@ llama_context::llama_context(
+         if (cparams.moe_cache_size > 0) {
+             moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft,
+                     cparams.moe_cache_size, cparams.moe_prefetch_size, cparams.moe_stage_size, cparams.moe_io_profile,
+-                    expert_pack, expert_profile);
++                    expert_pack, expert_profile, host_resident);
+         } else if (cparams.moe_stage_size > 0) {
+             LLAMA_LOG_WARN("%s: --moe-stage-mib requires a nonzero GPU expert cache\n", __func__);
+         }
+@@ -3449,6 +3453,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     auto * cache = lctx->moe_cache.get();
+     auto * io = lctx->cparams.moe_io_profile ? &lctx->moe_prefill_io : nullptr;
+     const bool pipeline = lctx->cparams.moe_prefill_pipeline && cache && ggml_backend_buffer_is_host(src->buffer);
++    const bool resident_tier = cache && cache->has_host_residents() && ggml_backend_buffer_is_host(src->buffer);
+ 
+     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+@@ -3483,8 +3488,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         llama_memory_ranges ranges;
+         size_t prefetch = budget;
+         for (int64_t e = 0; e < n_expert && prefetch >= expert_size; ++e) {
+-            if (st.used[e] && (!cache || !cache->is_resident(backend, src, e))) {
+-                ranges.push_back({base + e * expert_size, expert_size});
++            const auto * row = base + e * expert_size;
++            if (st.used[e] && (!cache || !cache->is_resident(backend, src, e)) &&
++                    (!resident_tier || !cache->is_host_resident(backend, row))) {
++                ranges.push_back({row, expert_size});
+                 prefetch -= expert_size;
+             }
+         }
+@@ -3503,6 +3510,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     auto upload_misses = [&](size_t offset, size_t size) {
+         if (pipeline) {
+             st.uploads.emplace_back(offset, size);
++        } else if (resident_tier) {
++            cache->upload(backend, dst, base + offset, offset, size, expert_size, io ? &io->resident_bytes : nullptr);
+         } else {
+             ggml_backend_tensor_set_async(backend, dst, base + offset, offset, size);
+         }
+@@ -3557,7 +3566,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+         // can read and stage host misses while they are in flight.
+         prefetch_misses();
+         for (const auto & [offset, size] : st.uploads) {
+-            const size_t staged = cache->upload(backend, dst, base + offset, offset, size, expert_size);
++            const size_t staged = cache->upload(backend, dst, base + offset, offset, size, expert_size,
++                    io ? &io->resident_bytes : nullptr);
+             if (io) {
+                 io->staged_bytes += staged;
+             }
+@@ -4740,6 +4750,7 @@ llama_context_params llama_context_default_params() {
+         /*.ple_prefetch_ahead           =*/ 0,
+         /*.moe_expert_pack              =*/ nullptr,
+         /*.moe_expert_profile           =*/ nullptr,
++        /*.moe_host_resident_size       =*/ 0,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
+         /*.embeddings                  =*/ false,
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 231a4c8..d58f9b5 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -410,6 +410,9 @@ struct llama_moe_cache::impl {
+         ggml_backend_buffer_ptr stage;
+         size_t stage_size = 0;
+         size_t stage_used = 0;
++        ggml_backend_buffer_ptr host_experts;
++        size_t host_experts_used = 0;
++        std::unordered_map<const uint8_t *, const uint8_t *> host_rows;
+     };
+ 
+     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
+@@ -449,6 +452,7 @@ struct llama_moe_cache::impl {
+     const bool profile;
+     std::unique_ptr<moe_expert_pack> pack;
+     size_t packed_fills = 0;
++    bool has_host_residents = false;
+     llama_moe_io_profile io;
+ 
+     stats stats_small; // up to 8 tokens per ubatch
+@@ -473,7 +477,8 @@ struct llama_moe_cache::impl {
+     ggml_context_ptr ctx_views;
+ 
+     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
+-            size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path, const char * expert_profile_path) :
++            size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path,
++            const char * expert_profile_path, size_t host_resident_size) :
+             n_expert_used(model.hparams.n_expert_used_max()), prefetch_size(prefetch_size), profile(profile),
+             layers(model.layers.size()) {
+         for (size_t i = 0; i < backends.size(); ++i) {
+@@ -749,14 +754,85 @@ struct llama_moe_cache::impl {
+             }
+         }
+         if (expert_profile_path && *expert_profile_path && !model.hparams.no_alloc) {
+-            prime_experts(read_expert_ranking(expert_profile_path, model.hparams.n_layer(), model.hparams.n_expert));
++            const auto ranking = read_expert_ranking(expert_profile_path, model.hparams.n_layer(), model.hparams.n_expert);
++            if (host_resident_size > 0) {
++                allocate_host_tier(backends, host_resident_size);
++            }
++            prime_experts(ranking);
++        }
++    }
++
++    void allocate_host_tier(const std::vector<ggml_backend_t> & backends, size_t requested) {
++        constexpr size_t reserve = 4ull * 1024 * 1024 * 1024;
++        size_t available = 0;
++        for (auto * backend : backends) {
++            const auto cpu = ggml_backend_get_device(backend);
++            if (ggml_backend_dev_type(cpu) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                size_t total = 0;
++                ggml_backend_dev_memory(cpu, &available, &total);
++                break;
++            }
++        }
++        size_t remaining = available > reserve ? std::min(requested, available - reserve) : 0;
++        size_t allocated = 0;
++        for (auto & d : devices) {
++            const auto buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
++            const size_t budget = std::min(remaining, d.host_bytes);
++            if (buft == nullptr || budget == 0 || !d.buf) {
++                continue;
++            }
++            d.host_experts.reset(ggml_backend_buft_alloc_buffer(buft, budget));
++            if (!d.host_experts || ggml_backend_buffer_get_type(d.host_experts.get()) != buft) {
++                d.host_experts.reset();
++                continue;
++            }
++            allocated += budget;
++            remaining -= budget;
++        }
++        LLAMA_LOG_INFO("%s: pinned MoE expert budget %.2f of %.2f MiB (%.2f MiB available before allocation)\n",
++                __func__, allocated/1048576.0, requested/1048576.0, available/1048576.0);
++    }
++
++    const uint8_t * expert_row(const layer & l, size_t tensor, int32_t expert) const {
++        if (!l.packed.empty()) {
++            const auto & field = *l.packed[tensor];
++            return pack->record(field, expert) + field.offset;
+         }
++        const auto * w = l.experts[tensor];
++        return static_cast<const uint8_t *>(w->data) + expert * w->nb[2];
++    }
++
++    bool prime_host_expert(device & d, const layer & l, int32_t expert) {
++        if (!d.host_experts) {
++            return false;
++        }
++        size_t bytes = 0;
++        for (const auto * w : l.experts) {
++            bytes += w->nb[2];
++        }
++        if (bytes > ggml_backend_buffer_get_size(d.host_experts.get()) - d.host_experts_used) {
++            return false;
++        }
++        auto * dest = static_cast<uint8_t *>(ggml_backend_buffer_get_base(d.host_experts.get())) + d.host_experts_used;
++        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++            const size_t stride = l.experts[ip]->nb[2];
++            const auto * source = expert_row(l, ip, expert);
++            memcpy(dest, source, stride);
++            d.host_rows.emplace(source, dest);
++            if (!l.packed.empty() && l.experts[ip]->data) {
++                d.host_rows.emplace(static_cast<const uint8_t *>(l.experts[ip]->data) + expert * stride, dest);
++            }
++            dest += stride;
++        }
++        d.host_experts_used += bytes;
++        return true;
+     }
+ 
+     void prime_experts(const std::vector<std::pair<uint16_t, uint16_t>> & ranked) {
+         const int64_t start_us = ggml_time_us();
+         size_t used = 0;
+         size_t bytes = 0;
++        size_t host_used = 0;
+         std::vector<int32_t> next_slot;
+         next_slot.reserve(groups.size());
+         for (const group & g : groups) {
+@@ -765,25 +841,24 @@ struct llama_moe_cache::impl {
+ 
+         for (const auto & [il, expert] : ranked) {
+             const layer & l = layers[il];
+-            if (l.ig < 0 || next_slot[l.ig] == 0) {
++            if (l.ig < 0) {
+                 continue;
+             }
+             group & g = groups[l.ig];
+             if (expert >= g.lru.n_expert) {
+                 continue;
+             }
++            if (next_slot[l.ig] == 0) {
++                host_used += prime_host_expert(devices[g.id], l, expert);
++                continue;
++            }
+             // Fill from the newest end so the lowest-priority seeded slot is evicted first.
+             const int32_t slot = --next_slot[l.ig];
+             const int32_t key = g.lru.make_key(il, expert);
+             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                 ggml_tensor * bank = g.banks[ip];
+                 const size_t stride = bank->nb[2];
+-                const auto * src = static_cast<const uint8_t *>(l.experts[ip]->data) + expert * stride;
+-                if (!l.packed.empty()) {
+-                    const auto & field = *l.packed[ip];
+-                    src = pack->record(field, expert) + field.offset;
+-                }
+-                ggml_backend_tensor_set(bank, src, slot * stride, stride);
++                ggml_backend_tensor_set(bank, expert_row(l, ip, expert), slot * stride, stride);
+                 bytes += stride;
+             }
+             g.lru.key_of[slot] = key;
+@@ -793,6 +868,14 @@ struct llama_moe_cache::impl {
+         }
+         LLAMA_LOG_INFO("%s: seeded %zu GPU expert slots (%.2f MiB) in %.1f ms\n", __func__,
+                 used, bytes/1024.0/1024.0, (ggml_time_us() - start_us)/1000.0);
++        if (host_used) {
++            has_host_residents = true;
++            size_t host_bytes = 0;
++            for (const auto & d : devices) {
++                host_bytes += d.host_experts_used;
++            }
++            LLAMA_LOG_INFO("%s: retained %zu experts in pinned RAM (%.2f MiB)\n", __func__, host_used, host_bytes/1048576.0);
++        }
+     }
+ 
+     ggml_backend_t backend(int32_t il) const {
+@@ -801,7 +884,7 @@ struct llama_moe_cache::impl {
+ 
+     ~impl() {
+         for (const auto & d : devices) {
+-            if (d.stage) {
++            if (d.stage || d.host_experts) {
+                 ggml_backend_synchronize(d.backend);
+             }
+         }
+@@ -837,6 +920,12 @@ struct llama_moe_cache::impl {
+         return backend == devices[g.id].backend && slots && slots[expert] >= 0 && slots[expert] < g.n_slots;
+     }
+ 
++    bool is_host_resident(ggml_backend_t backend, const uint8_t * row) const {
++        return has_host_residents && std::any_of(devices.begin(), devices.end(), [backend, row](const device & d) {
++            return backend == d.backend && d.host_rows.count(row) > 0;
++        });
++    }
++
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+         const auto it = bindings.find(w);
+         if (it == bindings.end()) {
+@@ -881,10 +970,10 @@ struct llama_moe_cache::impl {
+         }
+     }
+ 
+-    size_t upload(device & dev, ggml_tensor * dst, const void * data, size_t offset, size_t size, size_t expert_size) {
++    size_t upload_mapped(device & dev, ggml_tensor * dst, const uint8_t * src, size_t offset,
++            size_t size, size_t expert_size) {
+         // Stage complete rows until the next routing barrier. The backend owns
+         // these host bytes until it has completed all queued copies.
+-        const auto * src = static_cast<const uint8_t *>(data);
+         size_t staged = 0;
+         if (dev.stage && expert_size && size >= expert_size) {
+             const size_t remaining = dev.stage_size - dev.stage_used;
+@@ -902,11 +991,39 @@ struct llama_moe_cache::impl {
+         return staged;
+     }
+ 
++    size_t upload(device & dev, ggml_tensor * dst, const void * data, size_t offset, size_t size, size_t expert_size,
++            size_t * resident_bytes) {
++        const auto * src = static_cast<const uint8_t *>(data);
++        if (dev.host_rows.empty() || !expert_size) {
++            return upload_mapped(dev, dst, src, offset, size, expert_size);
++        }
++        size_t staged = 0;
++        size_t mapped_start = 0;
++        for (size_t pos = 0; size - pos >= expert_size; pos += expert_size) {
++            const auto row = dev.host_rows.find(src + pos);
++            if (row == dev.host_rows.end()) {
++                continue;
++            }
++            if (pos > mapped_start) {
++                staged += upload_mapped(dev, dst, src + mapped_start, offset + mapped_start, pos - mapped_start, expert_size);
++            }
++            ggml_backend_tensor_set_async(dev.backend, dst, row->second, offset + pos, expert_size);
++            if (resident_bytes) {
++                *resident_bytes += expert_size;
++            }
++            mapped_start = pos + expert_size;
++        }
++        if (mapped_start < size) {
++            staged += upload_mapped(dev, dst, src + mapped_start, offset + mapped_start, size - mapped_start, expert_size);
++        }
++        return staged;
++    }
++
+     size_t upload(ggml_backend_t backend, ggml_tensor * dst, const void * data, size_t offset,
+-            size_t size, size_t expert_size) {
++            size_t size, size_t expert_size, size_t * resident_bytes) {
+         for (auto & dev : devices) {
+             if (dev.backend == backend) {
+-                return upload(dev, dst, data, offset, size, expert_size);
++                return upload(dev, dst, data, offset, size, expert_size, resident_bytes);
+             }
+         }
+         ggml_backend_tensor_set_async(backend, dst, data, offset, size);
+@@ -968,6 +1085,9 @@ struct llama_moe_cache::impl {
+             if (!l.packed.empty()) {
+                 const auto & field = *l.packed.front();
+                 for (const auto & fill : fills) {
++                    if (dev.host_rows.count(expert_row(l, 0, fill.expert))) {
++                        continue;
++                    }
+                     if (left < field.stride) {
+                         break;
+                     }
+@@ -975,13 +1095,17 @@ struct llama_moe_cache::impl {
+                     left -= field.stride;
+                 }
+             } else {
+-                for (const auto * w : l.experts) {
+-                    const auto * base = static_cast<const uint8_t *>(w->data);
++                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++                    const auto * w = l.experts[ip];
+                     for (const auto & fill : fills) {
++                        const auto * row = expert_row(l, ip, fill.expert);
++                        if (dev.host_rows.count(row)) {
++                            continue;
++                        }
+                         if (left < w->nb[2]) {
+                             break;
+                         }
+-                        ranges.push_back({base + fill.expert * w->nb[2], w->nb[2]});
++                        ranges.push_back({row, w->nb[2]});
+                         left -= w->nb[2];
+                     }
+                 }
+@@ -1002,7 +1126,8 @@ struct llama_moe_cache::impl {
+                 const auto * record = pack->record(record_layout, fill.expert);
+                 for (size_t ip = 0; ip < l.packed.size(); ++ip) {
+                     const auto & field = *l.packed[ip];
+-                    upload(dev, g.banks[ip], record + field.offset, fill.slot*field.bytes, field.bytes, field.bytes);
++                    upload(dev, g.banks[ip], record + field.offset, fill.slot*field.bytes, field.bytes, field.bytes,
++                            profile ? &io.resident_bytes : nullptr);
+                     bytes += field.bytes;
+                 }
+             }
+@@ -1019,7 +1144,8 @@ struct llama_moe_cache::impl {
+                     }
+                     const size_t size = n*expert_size;
+                     const auto * source = static_cast<const uint8_t *>(w->data) + fills[i].expert*expert_size;
+-                    upload(dev, bank, source, fills[i].slot*expert_size, size, expert_size);
++                    upload(dev, bank, source, fills[i].slot*expert_size, size, expert_size,
++                            profile ? &io.resident_bytes : nullptr);
+                     bytes += size;
+                     i += n;
+                 }
+@@ -1067,8 +1193,10 @@ struct llama_moe_cache::impl {
+ };
+ 
+ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
+-        size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path, const char * expert_profile_path) :
+-    pimpl(new impl(model, backends, bufts, size, prefetch_size, stage_size, profile, pack_path, expert_profile_path)) {
++        size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path,
++        const char * expert_profile_path, size_t host_resident_size) :
++    pimpl(new impl(model, backends, bufts, size, prefetch_size, stage_size, profile, pack_path,
++            expert_profile_path, host_resident_size)) {
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+@@ -1097,18 +1225,26 @@ bool llama_moe_cache::is_resident(ggml_backend_t backend, const ggml_tensor * w,
+     return pimpl->is_resident(backend, w, expert);
+ }
+ 
++bool llama_moe_cache::is_host_resident(ggml_backend_t backend, const uint8_t * row) const {
++    return pimpl->is_host_resident(backend, row);
++}
++
++bool llama_moe_cache::has_host_residents() const {
++    return pimpl->has_host_residents;
++}
++
+ void llama_moe_cache::reset_staging(ggml_backend_t backend) {
+     pimpl->reset_staging(backend);
+ }
+ 
+ size_t llama_moe_cache::upload(ggml_backend_t backend, ggml_tensor * dst, const void * data,
+-        size_t offset, size_t size, size_t expert_size) {
+-    return pimpl->upload(backend, dst, data, offset, size, expert_size);
++        size_t offset, size_t size, size_t expert_size, size_t * resident_bytes) {
++    return pimpl->upload(backend, dst, data, offset, size, expert_size, resident_bytes);
+ }
+ 
+ void llama_moe_io_profile::log(const char * phase) const {
+-    LLAMA_LOG_INFO("moe_io[%s]: copies=%zu hit=%zu/%zu host_bytes=%zu device_bytes=%zu staged_bytes=%zu hinted_bytes=%zu route_wait_ms=%.3f hint_ms=%.3f\n",
+-            phase, copies, hits, requests, host_bytes, device_bytes, staged_bytes, hinted_bytes,
++    LLAMA_LOG_INFO("moe_io[%s]: copies=%zu hit=%zu/%zu host_bytes=%zu device_bytes=%zu staged_bytes=%zu resident_bytes=%zu hinted_bytes=%zu route_wait_ms=%.3f hint_ms=%.3f\n",
++            phase, copies, hits, requests, host_bytes, device_bytes, staged_bytes, resident_bytes, hinted_bytes,
+             route_wait_us / 1000.0, hint_us / 1000.0);
+ }
+ 
+@@ -1118,6 +1254,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+         if (d.buf) {
+             res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
+         }
++        if (d.host_experts) {
++            res[ggml_backend_buffer_get_type(d.host_experts.get())] += ggml_backend_buffer_get_size(d.host_experts.get());
++        }
+     }
+     if (pimpl->buf_host) {
+         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index fbd86ad..bfc3ecd 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -15,6 +15,7 @@ struct llama_moe_io_profile {
+     size_t host_bytes = 0;
+     size_t device_bytes = 0;
+     size_t staged_bytes = 0;
++    size_t resident_bytes = 0;
+     size_t hinted_bytes = 0;
+     int64_t route_wait_us = 0;
+     int64_t hint_us = 0;
+@@ -29,7 +30,7 @@ public:
+     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+     llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends,
+             const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, size_t prefetch_size,
+-            size_t stage_size, bool profile, const char * pack_path, const char * expert_profile_path);
++            size_t stage_size, bool profile, const char * pack_path, const char * expert_profile_path, size_t host_resident);
+     ~llama_moe_cache();
+ 
+     // the device that caches layer il
+@@ -48,9 +49,11 @@ public:
+     // returns the number of experts copied, 0 if expert e is not in the cache
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
+     bool is_resident(ggml_backend_t backend, const ggml_tensor * w, int64_t expert) const;
++    bool is_host_resident(ggml_backend_t backend, const uint8_t * row) const;
++    bool has_host_residents() const;
+     void reset_staging(ggml_backend_t backend); // call after synchronizing this backend
+     size_t upload(ggml_backend_t backend, ggml_tensor * dst, const void * data, size_t offset,
+-            size_t size, size_t expert_size);
++            size_t size, size_t expert_size, size_t * resident_bytes);
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 

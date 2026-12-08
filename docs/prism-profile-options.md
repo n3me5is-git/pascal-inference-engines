@@ -77,3 +77,11 @@ In router mode, `--pause-on-process game.exe,game2.exe` unloads model workers wh
 
 Add `--mmproj-gpu-on-demand` or use the launcher's `-VisionGpuOnDemand` with a projector file. The projector stays registered on CPU. For an uncached image, the server can temporarily load the GPU projector and release it after encoding. `--mmproj-gpu-reserve-mib` keeps a configurable memory margin (512 MiB by default). The CPU path handles images when memory is tight, and handles audio and multimodal batching.
 
+## Pinned RAM tier for ranked MoE weights
+
+`--moe-host-resident-mib N` reserves up to N MiB of pinned system RAM for the next ranked experts after the GPU cache is filled. It requires `--moe-expert-profile` and a nonzero GPU expert cache. The engine clips the initial reservation to leave 4 GiB of physical RAM available and falls back to mapped weights if the backend cannot allocate pinned host memory.
+
+The tier supplies expert weight copies during prefill and decode. The GPU cache still admits and evicts experts on actual routing. Other weights continue to use their existing paths. With `--moe-io-profile`, `resident_bytes` counts host-to-device bytes served from the pinned tier. The reported host budget applies to expert weights.
+
+Compare the same GGUF, drive, prompt and context with 0, 512 and 1,024 MiB. Record model startup, time to first token, sustained decode, minimum free RAM and SSD bytes read. Windows file-cache state can change the outcome. A ranking imported from another workload needs validation on held-out prompts.
+
