@@ -85,6 +85,8 @@ The tier supplies expert weight copies during prefill and decode. The GPU cache 
 
 Compare the same GGUF, drive, prompt and context with 0, 512 and 1,024 MiB. Record model startup, time to first token, sustained decode, minimum free RAM and SSD bytes read. Windows file-cache state can change the outcome. A ranking imported from another workload needs validation on held-out prompts.
 
+`--moe-expert-profile-host-only` leaves GPU cache population lazy. It selects the highest-ranked experts for pinned RAM so that GPU priming and RAM residency can be benchmarked independently. Use it with a nonzero `--moe-host-resident-mib`.
+
 ## Training named MoE cache profiles
 
 Start a worker with `--moe-expert-record coding.tsv` and a nonzero GPU expert cache. The server appends counts per layer and expert after a request. Each record distinguishes the bulk and small-batch CUDA paths. Choose a separate recording file per workload and model checkpoint. The file contains aggregate routing counts. Request content, user identifiers and outputs are excluded. Mixed traffic within the same worker contributes to the same recording.

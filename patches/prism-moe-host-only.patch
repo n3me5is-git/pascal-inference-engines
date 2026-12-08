@@ -1,0 +1,155 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index babbe1f..5d07c47 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2956,6 +2956,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.moe_host_resident_size = size_t(value) * 1024 * 1024;
+         }
+     ).set_env("LLAMA_ARG_MOE_HOST_RESIDENT_MIB"));
++    add_opt(common_arg(
++        {"--moe-expert-profile-host-only"},
++        "use the expert ranking for pinned RAM and leave the GPU cache to its usual lazy population",
++        [](common_params & params) {
++            params.moe_expert_profile_host_only = true;
++        }
++    ).set_env("LLAMA_ARG_MOE_EXPERT_PROFILE_HOST_ONLY"));
+     add_opt(common_arg(
+         {"--moe-expert-record"}, "FILE",
+         "append aggregate routed expert counts after each completed request (opt-in)",
+diff --git a/common/common.cpp b/common/common.cpp
+index aff9351..5983153 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1825,6 +1825,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.moe_expert_pack = params.moe_expert_pack.empty() ? nullptr : params.moe_expert_pack.c_str();
+     cparams.moe_expert_profile = params.moe_expert_profile.empty() ? nullptr : params.moe_expert_profile.c_str();
+     cparams.moe_host_resident_size = params.moe_host_resident_size;
++    cparams.moe_expert_profile_host_only = params.moe_expert_profile_host_only;
+     cparams.moe_expert_record = params.moe_expert_record.empty() ? nullptr : params.moe_expert_record.c_str();
+     cparams.loop_dynamic = params.loop_dynamic;
+ 
+diff --git a/common/common.h b/common/common.h
+index ce59648..d7aeb14 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -650,6 +650,7 @@ struct common_params {
+     std::string moe_expert_pack;
+     std::string moe_expert_profile;
+     size_t moe_host_resident_size = 0;
++    bool moe_expert_profile_host_only = false;
+     std::string moe_expert_record;
+ 
+     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
+diff --git a/include/llama.h b/include/llama.h
+index f3a38e7..a4578b3 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -424,6 +424,7 @@ extern "C" {
+         const char * moe_expert_pack; // optional file-backed, interleaved MoE records [EXPERIMENTAL]
+         const char * moe_expert_profile; // optional STRP v1 ranking used only to prime the GPU expert cache [EXPERIMENTAL]
+         size_t moe_host_resident_size; // maximum pinned backing storage for ranked experts that do not fit on the GPU [EXPERIMENTAL]
++        bool moe_expert_profile_host_only; // use the rank for host residency only [EXPERIMENTAL]
+         const char * moe_expert_record; // optional file for aggregate MoE routing counts [EXPERIMENTAL]
+ 
+         // Abort callback
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8fcb499..fa4115e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -619,10 +619,14 @@ llama_context::llama_context(
+         const char * expert_pack = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_expert_pack : nullptr;
+         const char * expert_profile = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_expert_profile : nullptr;
+         const size_t host_resident = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_host_resident_size : 0;
++        const bool host_only = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.moe_expert_profile_host_only;
+         const char * expert_record = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? params.moe_expert_record : nullptr;
+         if (host_resident && (!expert_profile || !*expert_profile)) {
+             throw std::runtime_error("--moe-host-resident-mib requires --moe-expert-profile");
+         }
++        if (host_only && !host_resident) {
++            throw std::runtime_error("--moe-expert-profile-host-only requires --moe-host-resident-mib");
++        }
+         if (expert_pack && *expert_pack && cparams.moe_cache_size == 0) {
+             throw std::runtime_error("--moe-expert-pack requires a nonzero GPU expert cache");
+         }
+@@ -635,7 +639,7 @@ llama_context::llama_context(
+         if (cparams.moe_cache_size > 0) {
+             moe_cache = std::make_unique<llama_moe_cache>(model, backend_ptrs, backend_buft,
+                     cparams.moe_cache_size, cparams.moe_prefetch_size, cparams.moe_stage_size, cparams.moe_io_profile,
+-                    expert_pack, expert_profile, host_resident, expert_record);
++                    expert_pack, expert_profile, host_resident, host_only, expert_record);
+         } else if (cparams.moe_stage_size > 0) {
+             LLAMA_LOG_WARN("%s: --moe-stage-mib requires a nonzero GPU expert cache\n", __func__);
+         }
+@@ -4758,6 +4762,7 @@ llama_context_params llama_context_default_params() {
+         /*.moe_expert_pack              =*/ nullptr,
+         /*.moe_expert_profile           =*/ nullptr,
+         /*.moe_host_resident_size       =*/ 0,
++        /*.moe_expert_profile_host_only =*/ false,
+         /*.moe_expert_record            =*/ nullptr,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index b0d7eee..b975fd9 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -490,7 +490,7 @@ struct llama_moe_cache::impl {
+ 
+     impl(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
+             size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path,
+-            const char * expert_profile_path, size_t host_resident_size, const char * expert_record) :
++            const char * expert_profile_path, size_t host_resident_size, bool host_only, const char * expert_record) :
+             n_expert_used(model.hparams.n_expert_used_max()), prefetch_size(prefetch_size), profile(profile),
+             layers(model.layers.size()) {
+         for (size_t i = 0; i < backends.size(); ++i) {
+@@ -770,7 +770,7 @@ struct llama_moe_cache::impl {
+             if (host_resident_size > 0) {
+                 allocate_host_tier(backends, host_resident_size);
+             }
+-            prime_experts(ranking);
++            prime_experts(ranking, host_only);
+         }
+         if (expert_record && *expert_record && !model.hparams.no_alloc) {
+             std::FILE * file = ggml_fopen(expert_record, "ab");
+@@ -896,7 +896,7 @@ struct llama_moe_cache::impl {
+         return true;
+     }
+ 
+-    void prime_experts(const std::vector<std::pair<uint16_t, uint16_t>> & ranked) {
++    void prime_experts(const std::vector<std::pair<uint16_t, uint16_t>> & ranked, bool host_only) {
+         const int64_t start_us = ggml_time_us();
+         size_t used = 0;
+         size_t bytes = 0;
+@@ -916,7 +916,7 @@ struct llama_moe_cache::impl {
+             if (expert >= g.lru.n_expert) {
+                 continue;
+             }
+-            if (next_slot[l.ig] == 0) {
++            if (host_only || next_slot[l.ig] == 0) {
+                 host_used += prime_host_expert(devices[g.id], l, expert);
+                 continue;
+             }
+@@ -1270,9 +1270,9 @@ struct llama_moe_cache::impl {
+ 
+ llama_moe_cache::llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts,
+         size_t size, size_t prefetch_size, size_t stage_size, bool profile, const char * pack_path,
+-        const char * expert_profile_path, size_t host_resident_size, const char * expert_record) :
++        const char * expert_profile_path, size_t host_resident_size, bool host_only, const char * expert_record) :
+     pimpl(new impl(model, backends, bufts, size, prefetch_size, stage_size, profile, pack_path,
+-            expert_profile_path, host_resident_size, expert_record)) {
++            expert_profile_path, host_resident_size, host_only, expert_record)) {
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 919fb74..8664c65 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -31,7 +31,7 @@ public:
+     llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends,
+             const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, size_t prefetch_size,
+             size_t stage_size, bool profile, const char * pack_path, const char * expert_profile_path,
+-            size_t host_resident, const char * expert_record);
++            size_t host_resident, bool host_only, const char * expert_record);
+     ~llama_moe_cache();
+ 
+     // the device that caches layer il

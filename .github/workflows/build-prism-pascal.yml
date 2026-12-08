@@ -18,6 +18,7 @@ on:
       - prism-pascal-qwen4-loop-dynamic-ranked
       - prism-pascal-qwen4-loop-dynamic-host
       - prism-pascal-qwen4-loop-dynamic-traced
+      - prism-pascal-qwen4-loop-dynamic-host-only
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
@@ -42,6 +43,7 @@ on:
       - patches/prism-moe-expert-profile.patch
         - patches/prism-moe-host-resident.patch
         - patches/prism-moe-expert-trace.patch
+        - patches/prism-moe-host-only.patch
       - scripts/pack-moe-experts.py
         - scripts/rank-moe-experts.py
       - scripts/start-prism-pascal.ps1
@@ -109,14 +111,17 @@ jobs:
           if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop-dynamic*') {
             $extra += 'prism-qwen4-loop-dynamic', 'prism-qwen4-loop-moe-cache'
           }
-          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced', 'prism-pascal-qwen4-loop-dynamic-host-only')) {
             $extra += 'prism-moe-expert-profile'
           }
-          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced', 'prism-pascal-qwen4-loop-dynamic-host-only')) {
             $extra += 'prism-moe-host-resident'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-traced') {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-traced', 'prism-pascal-qwen4-loop-dynamic-host-only')) {
             $extra += 'prism-moe-expert-trace'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-host-only') {
+            $extra += 'prism-moe-host-only'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -210,15 +215,18 @@ jobs:
           if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop-dynamic*') {
             $options += '--loop-dynamic'
           }
-          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced', 'prism-pascal-qwen4-loop-dynamic-host-only')) {
             $options += '--moe-expert-profile'
           }
-          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced', 'prism-pascal-qwen4-loop-dynamic-host-only')) {
             $options += '--moe-host-resident-mib'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-traced') {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-traced', 'prism-pascal-qwen4-loop-dynamic-host-only')) {
             $options += '--moe-expert-record'
             Copy-Item scripts/rank-moe-experts.py -Destination dist
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-host-only') {
+            $options += '--moe-expert-profile-host-only'
           }
           $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
           if (Test-Path -LiteralPath $driver) {
@@ -258,7 +266,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the looped engine candidate
-        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop') && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-ranked' && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-host' && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-traced'
+        if: github.ref_name == 'prism-pascal-qwen4-loop' || github.ref_name == 'prism-pascal-qwen4-loop-dynamic'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
