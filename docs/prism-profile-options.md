@@ -49,6 +49,7 @@ The `qwen4-24k` preset selects the q8 KV control with 4 GiB of GPU expert cache 
 | `moe-prefetch-mib` | Batches the mapped ranges for selected cache misses into one read-ahead hint before an upload. The cap applies to each scheduler copy. Zero disables it. |
 | `moe-stage-mib` | Adds a bounded page-locked host buffer per GPU for small expert-cache fills. The next GPU synchronization releases the buffer for reuse. Uploads outside the buffer budget follow the normal copy path. Zero disables it. |
 | `moe-cache-mib` | Controls the device budget for resident experts. The log reports slot capacity per group. |
+| `moe-expert-profile` | In the ranked-cache experimental build, prime the allocated expert slots from a compatible STRP v1 ranking. The context checks the model's routing dimensions, ordered pairs and inverse rank table. Omit the option for the original lazy fill. |
 | `moe-prefill-pipeline` | Queue resident device copies before handling the host misses for that expert tensor. This lets any pending copies overlap the read-ahead hint and host staging. With `moe-stage-mib`, the prefill path may stage complete expert rows within the same pinned budget as decode. |
 | `moe-io-profile` | Emit cumulative `moe_io` counters for routing waits, hits, transferred bytes, pinned bytes and hinted ranges. Use `--verbosity 5` when collecting diagnostics. Hinted bytes count requests to the OS, while route wait includes outstanding GPU work before selected IDs become available. |
 | `spec-mtp-adaptive` | In a single-slot worker with only MTP, compare the cost per emitted token for zero, one and two proposals. Set `spec-draft-n-max = 2` and leave the minimum at one or below. Zero proposals for a step still retains the draft context. |
@@ -58,6 +59,8 @@ The `qwen4-24k` preset selects the q8 KV control with 4 GiB of GPU expert cache 
 | `cuda-pascal-dp4a-attn` | On sm_61, enable the native DP4A GQA attention port for matching Q8_0, Q4_0 or Q4_1 caches, 128/256 head widths and up to eight queries. The implementation is adapted from [Kenneth Perry's Pascal patch series](https://github.com/s1mply-parad0x1cal/llama-cpp-sm61-optimizations) and uses the existing dispatch for other shapes. |
 
 The streaming option uses the file mapping and the Windows page cache. It leaves expert selections and weight bytes intact. The optional staging buffer comes from the same host-buffer backend used for other GPU transfers.
+
+For ranked-cache testing, use a profile from the same model family and routing layout. The flag selects initial cache placement at model load. It stays within the configured GPU cache budget and allows the existing replacement policy to adapt. Compare model load time as well as time to first token, repeated prefill, decode and output token IDs. A ranked profile does not select which experts the model executes.
 
 Generate a sidecar with `python pack-moe-experts.py --out qwen4-experts.pack shard-1.gguf shard-2.gguf` using the Python `gguf` package. The tool can pack selected layers with `--layers 0 1`. Budget extra disk space for the duplicated expert weights. The reader checks the entry bounds, tensor metadata, and the first, middle and last expert bytes against the original tensors. Layers absent from a partial pack continue reading from GGUF. Use the same model shards when generating and opening the pack.
 

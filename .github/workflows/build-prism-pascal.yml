@@ -15,6 +15,7 @@ on:
       - prism-pascal-qwen4
       - prism-pascal-qwen4-loop
       - prism-pascal-qwen4-loop-dynamic
+      - prism-pascal-qwen4-loop-dynamic-ranked
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
@@ -36,6 +37,7 @@ on:
       - patches/prism-qwen4-loop-v22.patch
       - patches/prism-qwen4-loop-dynamic.patch
       - patches/prism-qwen4-loop-moe-cache.patch
+      - patches/prism-moe-expert-profile.patch
       - scripts/pack-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
@@ -99,8 +101,11 @@ jobs:
           if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop*') {
             $extra += 'prism-qwen4-loop-v22'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic') {
+          if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop-dynamic*') {
             $extra += 'prism-qwen4-loop-dynamic', 'prism-qwen4-loop-moe-cache'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-ranked') {
+            $extra += 'prism-moe-expert-profile'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -191,8 +196,11 @@ jobs:
           if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop*') {
             $options += '--loop-adapter', '--loop-passes'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic') {
+          if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop-dynamic*') {
             $options += '--loop-dynamic'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-ranked') {
+            $options += '--moe-expert-profile'
           }
           $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
           if (Test-Path -LiteralPath $driver) {
@@ -232,7 +240,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the looped engine candidate
-        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop')
+        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop') && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-ranked'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
