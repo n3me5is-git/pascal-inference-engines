@@ -85,3 +85,9 @@ The tier supplies expert weight copies during prefill and decode. The GPU cache 
 
 Compare the same GGUF, drive, prompt and context with 0, 512 and 1,024 MiB. Record model startup, time to first token, sustained decode, minimum free RAM and SSD bytes read. Windows file-cache state can change the outcome. A ranking imported from another workload needs validation on held-out prompts.
 
+## Training named MoE cache profiles
+
+Start a worker with `--moe-expert-record coding.tsv` and a nonzero GPU expert cache. The server appends counts per layer and expert after a request. Each record distinguishes the bulk and small-batch CUDA paths. Choose a separate recording file per workload and model checkpoint. The file contains aggregate routing counts. Request content, user identifiers and outputs are excluded. Mixed traffic within the same worker contributes to the same recording.
+
+Compile the captured counts with `python rank-moe-experts.py coding.tsv --small-batch-weight 2 --out coding.strp`. The command also accepts multiple recordings from the same model. Keep the corresponding GGUF revision alongside the exported profile because the STRP header identifies the routing dimensions. Start a worker with `--moe-expert-profile coding.strp` to apply the result. To reset collection, use a new recording path. Recording is off by default.
+

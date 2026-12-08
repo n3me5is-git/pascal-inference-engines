@@ -17,6 +17,7 @@ on:
       - prism-pascal-qwen4-loop-dynamic
       - prism-pascal-qwen4-loop-dynamic-ranked
       - prism-pascal-qwen4-loop-dynamic-host
+      - prism-pascal-qwen4-loop-dynamic-traced
     paths:
       - .github/workflows/build-prism-pascal.yml
       - patches/prism-pascal-sm61.patch
@@ -40,7 +41,9 @@ on:
       - patches/prism-qwen4-loop-moe-cache.patch
       - patches/prism-moe-expert-profile.patch
         - patches/prism-moe-host-resident.patch
+        - patches/prism-moe-expert-trace.patch
       - scripts/pack-moe-experts.py
+        - scripts/rank-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
       - scripts/models.example.ini
@@ -106,11 +109,14 @@ jobs:
           if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop-dynamic*') {
             $extra += 'prism-qwen4-loop-dynamic', 'prism-qwen4-loop-moe-cache'
           }
-          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host')) {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
             $extra += 'prism-moe-expert-profile'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-host') {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
             $extra += 'prism-moe-host-resident'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-traced') {
+            $extra += 'prism-moe-expert-trace'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -204,11 +210,15 @@ jobs:
           if ($env:GITHUB_REF_NAME -like 'prism-pascal-qwen4-loop-dynamic*') {
             $options += '--loop-dynamic'
           }
-          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host')) {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-ranked', 'prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
             $options += '--moe-expert-profile'
           }
-          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-host') {
+          if ($env:GITHUB_REF_NAME -in @('prism-pascal-qwen4-loop-dynamic-host', 'prism-pascal-qwen4-loop-dynamic-traced')) {
             $options += '--moe-host-resident-mib'
+          }
+          if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-traced') {
+            $options += '--moe-expert-record'
+            Copy-Item scripts/rank-moe-experts.py -Destination dist
           }
           $driver = Join-Path $env:SystemRoot 'System32\nvcuda.dll'
           if (Test-Path -LiteralPath $driver) {
@@ -248,7 +258,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the looped engine candidate
-        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop') && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-ranked' && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-host'
+        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop') && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-ranked' && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-host' && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-traced'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
