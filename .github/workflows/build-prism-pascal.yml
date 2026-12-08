@@ -40,6 +40,7 @@ on:
       - patches/prism-qwen4-loop-moe-cache.patch
       - patches/prism-moe-expert-profile.patch
       - patches/prism-moe-cpu-overlap.patch
+      - patches/prism-moe-cpu-overlap-v2.patch
       - scripts/pack-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
@@ -110,7 +111,7 @@ jobs:
             $extra += 'prism-moe-expert-profile'
           }
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-ranked-overlap') {
-            $extra += 'prism-moe-cpu-overlap'
+            $extra += 'prism-moe-cpu-overlap', 'prism-moe-cpu-overlap-v2'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
@@ -245,7 +246,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish the looped engine candidate
-        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop') && github.ref_name != 'prism-pascal-qwen4-loop-dynamic-ranked'
+        if: startsWith(github.ref_name, 'prism-pascal-qwen4-loop') && !startsWith(github.ref_name, 'prism-pascal-qwen4-loop-dynamic-ranked')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

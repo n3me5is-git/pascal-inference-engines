@@ -1,0 +1,148 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f9c8638..3486c67 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2012,11 +2012,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         res->reset();
+ 
+         ggml_backend_sched_reset(sched.get());
+-        if (ubatch.n_tokens == 1 && moe_cache && moe_cache->cpu_overlap_enabled()) {
+-            ggml_backend_sched_set_eval_callback(sched.get(), sched_cpu_expert_output, this);
+-        } else {
+-            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+-        }
++        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+ 
+         //const auto t_start_us = ggml_time_us();
+ 
+@@ -3430,7 +3426,19 @@ ggml_status llama_context::graph_compute(
+     sync_pending = true;
+     copy_experts.reset();
+ 
++    const bool cpu_overlap = !batched && !cparams.cb_eval && moe_cache && moe_cache->cpu_overlap_enabled();
++    if (cpu_overlap) {
++        moe_cache->begin_cpu_overlap(true);
++        ggml_backend_sched_set_eval_callback(sched.get(), sched_cpu_expert_output, this);
++    }
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
++    if (cpu_overlap) {
++        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        if (!moe_cache->end_cpu_overlap()) {
++            LLAMA_LOG_ERROR("%s: the scheduled CPU expert output was not consumed\n", __func__);
++            status = GGML_STATUS_FAILED;
++        }
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+     }
+@@ -3443,7 +3451,7 @@ ggml_status llama_context::graph_compute(
+ bool llama_context::sched_cpu_expert_output(ggml_tensor * output, bool ask, void * user_data) {
+     auto * ctx = static_cast<llama_context *>(user_data);
+     if (ask) {
+-        return (output->flags & LLAMA_MOE_CPU_OUTPUT) && ctx->moe_cache->cpu_overlap_pending();
++        return ctx->moe_cache->cpu_overlap_pending(output);
+     }
+     ctx->moe_cache->finish_cpu_overlap(output);
+     return true;
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 71a5e7b..4670f95 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -532,6 +532,8 @@ struct llama_moe_cache::impl {
+     const bool cpu_overlap;
+     std::vector<int32_t> device_slot_map;
+     std::future<std::vector<float>> cpu_output;
++    const ggml_tensor * cpu_output_node = nullptr;
++    bool cpu_graph_active = false;
+     size_t cpu_lane = 0;
+     size_t cpu_experts = 0;
+ 
+@@ -1177,7 +1179,6 @@ struct llama_moe_cache::impl {
+                 ggml_nelements(input) != input->ne[0] || dev.host_rows.empty()) {
+             return -1;
+         }
+-        GGML_ASSERT(!cpu_output.valid());
+         int32_t placeholder = -1;
+         for (int32_t expert = 0; expert < l.slot_map->ne[1]; ++expert) {
+             if (slots[expert] >= 0 && std::find(ids.begin(), ids.end(), expert) == ids.end()) {
+@@ -1217,6 +1218,7 @@ struct llama_moe_cache::impl {
+ 
+     void finish_cpu_overlap(ggml_tensor * output) {
+         auto values = cpu_output.get();
++        cpu_output_node = nullptr;
+         GGML_ASSERT(output->type == GGML_TYPE_F32 && output->ne[2] == 1 &&
+                     cpu_lane < (size_t) output->ne[1] && values.size() == (size_t) output->ne[0]);
+         ggml_backend_tensor_set(output, values.data(), cpu_lane*output->nb[1], values.size()*sizeof(float));
+@@ -1270,17 +1272,27 @@ struct llama_moe_cache::impl {
+         dev.stage_used = 0;
+ 
+         std::vector<int32_t> planned;
+-        const ggml_tensor * cpu_input = cpu_overlap && sel->src[0]->ne[1] == 1 ? lookup->src[2] : nullptr;
++        const ggml_tensor * cpu_input = cpu_graph_active && !cpu_output.valid() ? lookup->src[2] : nullptr;
++        const ggml_tensor * output = nullptr;
+         if (cpu_input) {
+-            // The input must already have been evaluated by the router's split.
++            // Only dispatch work when this split contains the exact down projection.
+             for (int i = 0; i < n_nodes; ++i) {
+-                if (ggml_graph_node(graph, i) == cpu_input || ggml_graph_node(graph, i) == cpu_input->view_src) {
++                const ggml_tensor * node = ggml_graph_node(graph, i);
++                if (node == cpu_input || node == cpu_input->view_src) {
+                     cpu_input = nullptr;
+                     break;
+                 }
++                if ((node->flags & LLAMA_MOE_CPU_OUTPUT) && node->op == GGML_OP_MUL_MAT_ID &&
++                        node->src[2] && node->src[2]->view_src == lookup) {
++                    output = node;
++                }
+             }
+         }
+-        const int32_t cpu_expert = start_cpu_overlap(cpu_input, l, dev, il, g.lru.slot_map[il], planned);
++        const int32_t cpu_expert = output == nullptr ? -1 :
++            start_cpu_overlap(cpu_input, l, dev, il, g.lru.slot_map[il], planned);
++        if (cpu_expert >= 0) {
++            cpu_output_node = output;
++        }
+         size_t n_hit = 0;
+         if (!g.lru.plan(il, planned.empty() ? ids.data() : planned.data(), ids.size(), sel->src[0]->ne[1], fills, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+@@ -1427,8 +1439,23 @@ bool llama_moe_cache::cpu_overlap_enabled() const {
+     return pimpl->cpu_overlap && pimpl->has_host_residents;
+ }
+ 
+-bool llama_moe_cache::cpu_overlap_pending() const {
+-    return pimpl->cpu_output.valid();
++void llama_moe_cache::begin_cpu_overlap(bool enabled) {
++    pimpl->cpu_graph_active = enabled;
++}
++
++bool llama_moe_cache::end_cpu_overlap() {
++    pimpl->cpu_graph_active = false;
++    if (!pimpl->cpu_output.valid()) {
++        return true;
++    }
++    pimpl->cpu_output.wait();
++    pimpl->cpu_output = {};
++    pimpl->cpu_output_node = nullptr;
++    return false;
++}
++
++bool llama_moe_cache::cpu_overlap_pending(const ggml_tensor * output) const {
++    return pimpl->cpu_output_node == output;
+ }
+ 
+ void llama_moe_cache::finish_cpu_overlap(ggml_tensor * output) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 2c82f85..6fcf2e5 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -55,7 +55,9 @@ public:
+     bool is_host_resident(ggml_backend_t backend, const uint8_t * row) const;
+     bool has_host_residents() const;
+     bool cpu_overlap_enabled() const;
+-    bool cpu_overlap_pending() const;
++    void begin_cpu_overlap(bool enabled);
++    bool end_cpu_overlap();
++    bool cpu_overlap_pending(const ggml_tensor * output) const;
+     void finish_cpu_overlap(ggml_tensor * output);
+     void record_bulk_routes(const ggml_tensor * w, const ggml_tensor * ids, const int32_t * selected);
+     void flush_routes();
