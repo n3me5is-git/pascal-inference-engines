@@ -41,6 +41,7 @@ on:
       - patches/prism-moe-expert-profile.patch
       - patches/prism-moe-cpu-overlap.patch
       - patches/prism-moe-cpu-overlap-v2.patch
+      - patches/prism-moe-cpu-overlap-v3.patch
       - scripts/pack-moe-experts.py
       - scripts/start-prism-pascal.ps1
       - scripts/measure-checkpoint.ps1
@@ -111,7 +112,7 @@ jobs:
             $extra += 'prism-moe-expert-profile'
           }
           if ($env:GITHUB_REF_NAME -eq 'prism-pascal-qwen4-loop-dynamic-ranked-overlap') {
-            $extra += 'prism-moe-cpu-overlap', 'prism-moe-cpu-overlap-v2'
+            $extra += 'prism-moe-cpu-overlap', 'prism-moe-cpu-overlap-v2', 'prism-moe-cpu-overlap-v3'
           }
           foreach ($name in $extra) {
             $extraPatch = (Resolve-Path -LiteralPath "patches/$name.patch").ProviderPath
